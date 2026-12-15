@@ -9,7 +9,7 @@ import streamlit as st
 from google import genai
 from google.genai import types
 
-st.set_page_config(page_title="Auditoria de Canhotas v1.0", layout="wide")
+st.set_page_config(page_title="Auditoria de Canhotas v1.1", layout="wide")
 st.title("🛡️ Painel de Auditoria Operacional e Grafotécnica")
 
 api_key = st.secrets.get("GEMINI_API_KEY")
@@ -19,32 +19,73 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 
-COLABORADORES_CADASTRADOS = [
-    "ALDO GOMES",
-    "RICARDO TEIXEIRA",
-    "CLEITON"
-]
+PASTA_GABARITOS = "gabaritos"
+EXTENSOES_IMAGEM = (".jpg", ".jpeg", ".png", ".webp")
+
+def normalizar_texto_base(texto):
+    if not texto:
+        return ""
+    texto_norm = unicodedata.normalize("NFD", str(texto)).encode("ascii", "ignore").decode("utf-8")
+    texto_limpo = re.sub(r"[^A-Z0-9 ]", " ", texto_norm.upper().strip())
+    return re.sub(r"\s+", " ", texto_limpo).strip()
 
 def normalizar_nome_arquivo(texto):
-    if not texto:
-        return "DESCONHECIDO"
-    texto_norm = unicodedata.normalize('NFD', texto).encode('ascii', 'ignore').decode("utf-8")
-    texto_limpo = re.sub(r'[^A-Z0-9 ]', '', texto_norm.upper().strip())
-    return texto_limpo.replace(" ", "_")
+    base = normalizar_texto_base(texto)
+    return base.replace(" ", "_") if base else "DESCONHECIDO"
 
-def identificar_colaborador(nome_lido):
-    nome_norm = normalizar_nome_arquivo(nome_lido).replace("_", " ")
-    for colab in COLABORADORES_CADASTRADOS:
+def carregar_gabaritos(pasta=PASTA_GABARITOS):
+    """
+    Lê dinamicamente os arquivos de assinatura da pasta /gabaritos.
+    Retorna um dicionário: { "NOME OFICIAL": "caminho/do/arquivo.ext" }
+    """
+    mapa = {}
+    if not os.path.isdir(pasta):
+        return mapa
+
+    for arquivo in sorted(os.listdir(pasta)):
+        caminho = os.path.join(pasta, arquivo)
+        if not os.path.isfile(caminho):
+            continue
+        nome_sem_ext, ext = os.path.splitext(arquivo)
+        if ext.lower() not in EXTENSOES_IMAGEM:
+            continue
+
+        nome_oficial = normalizar_texto_base(nome_sem_ext.replace("_", " "))
+        if nome_oficial and nome_oficial not in mapa:
+            mapa[nome_oficial] = caminho
+
+    return mapa
+
+def identificar_colaborador(nome_lido, mapa_gabaritos):
+    nome_norm = normalizar_texto_base(nome_lido)
+    if not nome_norm or nome_norm in {"N A", "NA", "DESCONHECIDO", "NONE"}:
+        return None
+
+    # 1. Correspondência exata
+    if nome_norm in mapa_gabaritos:
+        return nome_norm
+
+    # 2. Correspondência por inclusão (ex.: nome completo vs. leitura parcial)
+    for colab in mapa_gabaritos.keys():
         if colab in nome_norm or nome_norm in colab:
             return colab
+
+    # 3. Correspondência por tokens (ex.: primeiro e último nome)
+    tokens_lidos = set(nome_norm.split())
+    if len(tokens_lidos) >= 2:
+        for colab in mapa_gabaritos.keys():
+            tokens_colab = set(colab.split())
+            if len(tokens_lidos.intersection(tokens_colab)) >= 2:
+                return colab
+
     return None
 
 def limpar_e_parsear_json(texto_resposta):
     if not texto_resposta:
         raise ValueError("A resposta da API retornou vazia.")
-    texto_limpo = re.sub(r'^```json\s*', '', texto_resposta.strip(), flags=re.MULTILINE)
-    texto_limpo = re.sub(r'^```\s*', '', texto_limpo, flags=re.MULTILINE)
-    texto_limpo = re.sub(r'```$', '', texto_limpo, flags=re.MULTILINE).strip()
+    texto_limpo = re.sub(r"^```json\s*", "", texto_resposta.strip(), flags=re.MULTILINE)
+    texto_limpo = re.sub(r"^```\s*", "", texto_limpo, flags=re.MULTILINE)
+    texto_limpo = re.sub(r"```$", "", texto_limpo, flags=re.MULTILINE).strip()
     return json.loads(texto_limpo)
 
 def obter_modelos_candidatos(client):
@@ -57,11 +98,11 @@ def obter_modelos_candidatos(client):
     modelos_detectados = []
     try:
         for m in client.models.list():
-            nome = getattr(m, 'name', '') or getattr(m, 'model_id', '')
-            nome_limpo = nome.replace('models/', '')
-            methods = getattr(m, 'supported_generation_methods', []) or getattr(m, 'supported_actions', [])
-            if not methods or 'generateContent' in str(methods):
-                if nome_limpo and 'gemini' in nome_limpo and nome_limpo not in modelos_detectados:
+            nome = getattr(m, "name", "") or getattr(m, "model_id", "")
+            nome_limpo = nome.replace("models/", "")
+            methods = getattr(m, "supported_generation_methods", []) or getattr(m, "supported_actions", [])
+            if not methods or "generateContent" in str(methods):
+                if nome_limpo and "gemini" in nome_limpo and nome_limpo not in modelos_detectados:
                     modelos_detectados.append(nome_limpo)
     except Exception:
         pass
@@ -96,6 +137,20 @@ def processar_com_fallback(client, prompt, contents):
                 break
     raise RuntimeError("Falha na comunicação com a API Gemini:\n" + "\n".join(erros))
 
+mapa_gabaritos = carregar_gabaritos(PASTA_GABARITOS)
+colaboradores_ativos = sorted(mapa_gabaritos.keys())
+
+with st.sidebar:
+    st.subheader("📁 Base de Gabaritos Ativa")
+    st.caption(f"Pasta monitorada: `{PASTA_GABARITOS}/`")
+    st.metric("Colaboradores Detectados", len(colaboradores_ativos))
+    if colaboradores_ativos:
+        with st.expander("Ver colaboradores carregados"):
+            for c in colaboradores_ativos:
+                st.write(f"• {c} (`{os.path.basename(mapa_gabaritos[c])}`)")
+    else:
+        st.warning("Nenhum gabarito encontrado na pasta.")
+
 # Interface de Entrada
 col1, col2 = st.columns(2)
 with col1:
@@ -106,6 +161,8 @@ with col2:
 if st.button("🚀 Executar Auditoria", type="primary"):
     if not canhotas_files or not fatura_file:
         st.warning("Envie as canhotas e a fatura para iniciar.")
+    elif not mapa_gabaritos:
+        st.error(f"Nenhuma assinatura de referência encontrada em `{PASTA_GABARITOS}/`.")
     else:
         try:
             # Etapa 1: Leitura da Fatura
@@ -131,6 +188,7 @@ if st.button("🚀 Executar Auditoria", type="primary"):
             # Etapa 2: Leitura e Perícia das Canhotas
             with st.spinner(f"Auditando lote de {len(canhotas_files)} canhotas..."):
                 canhotas_processadas = []
+                lista_referencia_prompt = "\n".join(f"- {nome}" for nome in colaboradores_ativos)
 
                 for c_file in canhotas_files:
                     c_file.seek(0)
@@ -142,30 +200,33 @@ if st.button("🚀 Executar Auditoria", type="primary"):
                         c_contents = [img]
                         imagem_preview = img
 
-                    prompt_leitura = """
+                    prompt_leitura = f"""
                     Analise esta canhota e extraia:
-                    {
-                        "colaborador": "NOME COMPLETO LIDO no campo 'Colaborador' ou N/A",
+                    1. O nome do colaborador no campo 'Colaborador' ou assinatura/identificação. Priorize associar ao nome mais compatível da relação oficial abaixo quando houver correspondência clara; se não houver identificação legível, retorne "N/A".
+                    2. A quantidade inteira de peças/itens do documento.
+
+                    RELAÇÃO OFICIAL DE COLABORADORES (BASE DE GABARITOS):
+                    {lista_referencia_prompt}
+
+                    Responda exclusivamente no formato JSON estrito:
+                    {{
+                        "colaborador": "NOME DO COLABORADOR OU N/A",
                         "quantidade": 1
-                    }
-                    Note: A quantidade deve ser um número inteiro extraído do total de peças do documento.
+                    }}
                     """
                     res_leitura = processar_com_fallback(client, prompt_leitura, c_contents)
-                    
+
                     nome_lido = res_leitura.get("colaborador", "N/A")
                     qtd_item = int(res_leitura.get("quantidade", 1))
-                    colaborador_oficial = identificar_colaborador(nome_lido)
+                    colaborador_oficial = identificar_colaborador(nome_lido, mapa_gabaritos)
 
                     status_grafotecnico = "SEM_GABARITO"
-                    detalhe_grafotecnico = "Sem imagem de referência na pasta /gabaritos."
+                    detalhe_grafotecnico = "Colaborador não identificado ou sem imagem de referência na pasta /gabaritos."
                     gabarito_path = None
 
-                    if colaborador_oficial:
-                        chave_arquivo = normalizar_nome_arquivo(colaborador_oficial)
-                        path_tentativa = f"gabaritos/{chave_arquivo}.jpg"
-
-                        if os.path.exists(path_tentativa):
-                            gabarito_path = path_tentativa
+                    if colaborador_oficial and colaborador_oficial in mapa_gabaritos:
+                        gabarito_path = mapa_gabaritos[colaborador_oficial]
+                        if os.path.exists(gabarito_path):
                             gabarito_img = Image.open(gabarito_path)
 
                             prompt_grafotecnico = """
@@ -208,7 +269,7 @@ if st.button("🚀 Executar Auditoria", type="primary"):
             m1, m2, m3 = st.columns(3)
             m1.metric("Total Exigido (Fatura)", f"{total_exigido_fatura} un")
             m2.metric("Total Validadas (Canhotas)", f"{total_auditado} un", delta=f"{diferenca} un vs Fatura")
-            
+
             if diferenca == 0:
                 m3.success("✅ AUDITORIA CONFORMADA (100% BATEU)")
             elif diferenca > 0:
@@ -220,16 +281,16 @@ if st.button("🚀 Executar Auditoria", type="primary"):
             st.subheader("👥 Relação de Colaboradores Validados")
 
             df_canhotas = pd.DataFrame(canhotas_processadas)
-            
+
             for colab, group in df_canhotas.groupby("colaborador_oficial"):
                 qtd_total_colab = group["quantidade"].sum()
                 status_geral = "CONFORME" if all(s == "CONFORME" for s in group["status_grafotecnico"]) else "SUSPEITO"
-                
+
                 c_nome, c_qtd, c_status, c_acao = st.columns([3, 2, 2, 2])
-                
+
                 c_nome.write(f"**{colab}**")
                 c_qtd.write(f"**{qtd_total_colab}** item(ns)")
-                
+
                 if status_geral == "CONFORME":
                     c_status.markdown("🟢 **Validações OK**")
                 else:
@@ -241,7 +302,7 @@ if st.button("🚀 Executar Auditoria", type="primary"):
                         for idx, row in group.iterrows():
                             st.write(f"**Canhota:** `{row['nome_arquivo']}` | **Qtd:** {row['quantidade']}")
                             st.caption(f"**Parecer:** {row['status_grafotecnico']} - {row['detalhe_grafotecnico']}")
-                            
+
                             sub_col1, sub_col2 = st.columns(2)
                             with sub_col1:
                                 if row["imagem_original"]:
