@@ -3,13 +3,14 @@ import os
 import time
 import re
 import unicodedata
+from datetime import datetime, timezone
 import pandas as pd
 from PIL import Image
 import streamlit as st
 from google import genai
 from google.genai import types
 
-st.set_page_config(page_title="Auditoria de Canhotas v2.0", layout="wide")
+st.set_page_config(page_title="Auditoria de Canhotas v2.1", layout="wide")
 st.title("🛡️ Painel de Auditoria Operacional e Grafotécnica")
 
 api_key = st.secrets.get("GEMINI_API_KEY")
@@ -134,7 +135,8 @@ def limpar_e_parsear_json(texto_resposta):
     return json.loads(texto_limpo)
 
 
-def obter_modelos_candidatos(client):
+@st.cache_data(ttl=3600, show_spinner=False)
+def obter_modelos_candidatos_cacheados(_client):
     modelos_prioritarios = [
         "gemini-2.0-flash",
         "gemini-2.0-flash-lite",
@@ -143,7 +145,7 @@ def obter_modelos_candidatos(client):
     ]
     modelos_detectados = []
     try:
-        for m in client.models.list():
+        for m in _client.models.list():
             nome = getattr(m, "name", "") or getattr(m, "model_id", "")
             nome_limpo = nome.replace("models/", "")
             methods = getattr(m, "supported_generation_methods", []) or getattr(m, "supported_actions", [])
@@ -158,7 +160,7 @@ def obter_modelos_candidatos(client):
 
 
 def processar_com_fallback(client, prompt, contents):
-    modelos_candidatos = obter_modelos_candidatos(client)
+    modelos_candidatos = obter_modelos_candidatos_cacheados(client)
     erros = []
 
     for modelo in modelos_candidatos:
@@ -185,11 +187,68 @@ def processar_com_fallback(client, prompt, contents):
     raise RuntimeError("Falha na comunicação com a API Gemini:\n" + "\n".join(erros))
 
 
+def registrar_override(idx, status_final=None, quantidade_final=None, decisao_manual=None):
+    item = st.session_state["resultados_auditoria"][idx]
+    if status_final is not None:
+        item["status_final"] = status_final
+    if decisao_manual is not None:
+        item["decisao_manual"] = decisao_manual
+    if quantidade_final is not None:
+        qtd_int = max(0, int(quantidade_final))
+        item["quantidade_final"] = qtd_int
+        item["quantidade"] = qtd_int
+        item["alterado_manual_qtd"] = (qtd_int != item["quantidade_ia"])
+    item["timestamp_override"] = datetime.now(timezone.utc).isoformat()
+
+
+def montar_payload_exportacao(canhotas, total_fatura, valor_fatura, nome_fatura):
+    registros = []
+    for item in canhotas:
+        qtd_ia = int(item.get("quantidade_ia", item.get("quantidade", 0)))
+        qtd_final = int(item.get("quantidade_final", item.get("quantidade", 0)))
+        registros.append({
+            "id": item["id"],
+            "nome_arquivo": item["nome_arquivo"],
+            "colaborador_lido": item["colaborador_lido"],
+            "colaborador_oficial": item["colaborador_oficial"],
+            "itens_resumo": item["itens_resumo"],
+            "quantidade_ia": qtd_ia,
+            "quantidade_final": qtd_final,
+            "alterado_manual_qtd": bool(item.get("alterado_manual_qtd", qtd_final != qtd_ia)),
+            "score_ia": int(item["score_ia"]),
+            "status_ia": item["status_ia"],
+            "status_final": item["status_final"],
+            "decisao_manual": item.get("decisao_manual"),
+            "timestamp_override": item.get("timestamp_override"),
+            "detalhe_grafotecnico": item["detalhe_grafotecnico"],
+        })
+
+    total_validado = sum(r["quantidade_final"] for r in registros if r["status_final"] == "VALIDADO")
+    total_invalidado = sum(r["quantidade_final"] for r in registros if r["status_final"] == "INVALIDADO")
+    total_pendente = sum(r["quantidade_final"] for r in registros if r["status_final"] == "REQUER_ATENCAO")
+
+    return {
+        "gerado_em_utc": datetime.now(timezone.utc).isoformat(),
+        "fatura_arquivo": nome_fatura,
+        "total_exigido_fatura": int(total_fatura),
+        "valor_total_fatura": float(valor_fatura),
+        "total_validado_canhotas": int(total_validado),
+        "total_invalidado_canhotas": int(total_invalidado),
+        "total_pendente_canhotas": int(total_pendente),
+        "diferenca_vs_fatura": int(total_validado - total_fatura),
+        "itens": registros,
+    }
+
+
 # Estado persistente para override manual em tempo real
 if "resultados_auditoria" not in st.session_state:
     st.session_state["resultados_auditoria"] = None
 if "total_exigido_fatura" not in st.session_state:
     st.session_state["total_exigido_fatura"] = 0
+if "valor_total_fatura" not in st.session_state:
+    st.session_state["valor_total_fatura"] = 0.0
+if "nome_fatura_atual" not in st.session_state:
+    st.session_state["nome_fatura_atual"] = ""
 
 mapa_gabaritos = carregar_gabaritos(PASTA_GABARITOS)
 colaboradores_ativos = sorted(mapa_gabaritos.keys())
@@ -246,13 +305,17 @@ if st.button("🚀 Executar Auditoria", type="primary"):
                 """
                 dados_fatura = processar_com_fallback(client, prompt_fatura, fatura_contents)
                 st.session_state["total_exigido_fatura"] = int(dados_fatura.get("quantidade_total_faturada", 0))
+                st.session_state["valor_total_fatura"] = float(dados_fatura.get("valor_total_fatura", 0.0) or 0.0)
+                st.session_state["nome_fatura_atual"] = fatura_file.name
 
             # Etapa 2: Leitura e Perícia das Canhotas
             with st.spinner(f"Auditando lote de {len(canhotas_files)} canhotas..."):
                 canhotas_processadas = []
                 lista_referencia_prompt = "\n".join(f"- {nome}" for nome in colaboradores_ativos)
+                barra = st.progress(0.0, text="Iniciando auditoria das canhotas...")
 
                 for idx_c, c_file in enumerate(canhotas_files):
+                    barra.progress(idx_c / len(canhotas_files), text=f"Auditando {c_file.name} ({idx_c + 1}/{len(canhotas_files)})...")
                     c_file.seek(0)
                     if c_file.type == "application/pdf":
                         c_contents = [types.Part.from_bytes(data=c_file.read(), mime_type="application/pdf")]
@@ -266,15 +329,15 @@ if st.button("🚀 Executar Auditoria", type="primary"):
                     Analise esta canhota da "LIECO LAVANDERIA INDUSTRIAL" focando EXCLUSIVAMENTE na estrutura da tabela e na identificação do signatário.
                     Ignore número de controle (Nº), data, horário e código SPT/OS.
 
-                    1. QUANTIDADE (COLUNA "QUANT." + COLUNA "DESCRIÇÃO" À DIREITA):
-                       - Cada linha possui uma quantidade na coluna "QUANT." associada diretamente à descrição à direita ("Macacão Brim", "Calça Brim", "Camisa Brim", "Camisa", "Costura", "T. Velcro", "T. Zíper").
-                       - Números costumam vir com zero à esquerda (ex.: "01" = 1, "02" = 2, "04" = 4).
-                       - REGRA ANTI-RUÍDO: Um traço vertical contínuo riscando linhas vazias na coluna "QUANT." é apenas anulação de espaço em branco (0). Nunca o conte como "1".
-                       - Leia também o valor numérico na linha "TOTAL DE PEÇAS".
+1. QUANTIDADE (COLUNA "QUANT." + COLUNA "DESCRIÇÃO" À DIREITA):
+  - Cada linha possui uma quantidade na coluna "QUANT." associada diretamente à descrição à direita ("Macacão Brim", "Calça Brim", "Camisa Brim", "Camisa", "Costura", "T. Velcro", "T. Zíper").
+  - Números costumam vir com zero à esquerda (ex.: "01" = 1, "02" = 2, "04" = 4).
+  - REGRA ANTI-RUÍDO: Um traço vertical contínuo riscando linhas vazias na coluna "QUANT." é apenas anulação de espaço em branco (0). Nunca o conte como "1".
+  - Leia também o valor numérico na linha "TOTAL DE PEÇAS".
 
-                    2. IDENTIFICAÇÃO DO COLABORADOR:
-                       - Leia o campo "Colaborador:" e também a assinatura sobre "Cliente" (canto inferior direito).
-                       - Associe ao nome mais compatível da relação oficial abaixo ou retorne "N/A".
+2. IDENTIFICAÇÃO DO COLABORADOR:
+- Leia o campo "Colaborador:" e também a assinatura sobre "Cliente" (canto inferior direito ou deslocada na linha "TOTAL DE PEÇAS").
+  - Associe ao nome mais compatível da relação oficial abaixo ou retorne "N/A".
 
                     RELAÇÃO OFICIAL DE COLABORADORES (BASE DE GABARITOS):
                     {lista_referencia_prompt}
@@ -329,17 +392,17 @@ if st.button("🚀 Executar Auditoria", type="primary"):
 
                             prompt_grafotecnico = f"""
                             Você é um perito grafotécnico automatizado.
-                            Compare a ASSINATURA sobre a linha "Cliente" (canto inferior direito da canhota) com a ASSINATURA DO GABARITO DE REFERÊNCIA (segunda imagem).
+                            Compare a ASSINATURA manuscrita do cliente na canhota (normalmente sobre "Cliente" no canto inferior direito, mas aceite também se estiver deslocada na linha "TOTAL DE PEÇAS") com a ASSINATURA DO GABARITO DE REFERÊNCIA (segunda imagem).
                             Ignore a rubrica sobre "Lieco" (canto inferior esquerdo).
 
                             Colaborador de referência: {colaborador_oficial}
 
                             DEFINA "score_confianca" DE 0 A 100 COM BASE NA ESTRUTURA MORFOLÓGICA:
-                            - 90 a 100: Mesma estrutura, proporção, inclinação e formação das letras do mesmo punho escritor (100 apenas quando a correspondência é plena e nítida).
-                            - 75 a 89: Mesmo punho escritor com variações naturais de pressa, espaço, caneta ou iluminação/foto.
-                            - 40 a 74: Semelhança parcial, abreviação, borrão ou dúvida que exige revisão humana.
-                            - 1 a 39: Divergência acentuada de traçado/caligrafia em relação ao gabarito.
-                            - 0: Ausência de assinatura no campo "Cliente" ou assinatura claramente de outra pessoa.
+- 90 a 100: Mesma estrutura, proporção, inclinação e formação das letras do mesmo punho escritor (100 apenas quando a correspondência é plena e nítida).
+- 75 a 89: Mesmo punho escritor com variações naturais de pressa, espaço, caneta ou iluminação/foto.
+- 40 a 74: Semelhança parcial, abreviação, borrão ou dúvida que exige revisão humana.
+- 1 a 39: Divergência acentuada de traçado/caligrafia em relação ao gabarito.
+- 0: Ausência de assinatura do cliente ou assinatura claramente de outra pessoa.
 
                             Responda exclusivamente em JSON estrito:
                             {{
@@ -357,30 +420,37 @@ if st.button("🚀 Executar Auditoria", type="primary"):
                         "nome_arquivo": c_file.name,
                         "colaborador_lido": nome_lido if ass_cliente in {"", "N/A", None} else f"{nome_lido} ({ass_cliente})",
                         "colaborador_oficial": colaborador_oficial if colaborador_oficial else "NÃO CADASTRADO",
+                        "quantidade_ia": qtd_item,
+                        "quantidade_final": qtd_item,
                         "quantidade": qtd_item,
+                        "alterado_manual_qtd": False,
                         "itens_resumo": itens_formatados,
                         "score_ia": score_ia,
                         "status_ia": status_ia,
                         "status_final": status_ia,
                         "decisao_manual": None,
+                        "timestamp_override": None,
                         "detalhe_grafotecnico": detalhe_grafotecnico,
                         "imagem_original": imagem_preview,
                         "gabarito_path": gabarito_path
                     })
 
+                barra.progress(1.0, text="Auditoria concluída.")
                 st.session_state["resultados_auditoria"] = canhotas_processadas
 
         except Exception as e:
             st.error("Erro durante a execução da auditoria:")
             st.code(str(e))
 
-# Renderização do Painel (com recálculo automático após decisão manual em Ver Evidências)
+# Renderização do Painel (com recálculo automático após decisão manual ou edição de quantidade)
 if st.session_state["resultados_auditoria"] is not None:
     canhotas_processadas = st.session_state["resultados_auditoria"]
     total_exigido_fatura = st.session_state["total_exigido_fatura"]
+    valor_total_fatura = st.session_state["valor_total_fatura"]
+    nome_fatura_atual = st.session_state["nome_fatura_atual"]
 
     total_auditado = sum(
-        item["quantidade"] for item in canhotas_processadas if item["status_final"] == "VALIDADO"
+        int(item["quantidade_final"]) for item in canhotas_processadas if item["status_final"] == "VALIDADO"
     )
     qtd_pendentes = sum(
         1 for item in canhotas_processadas if item["status_final"] == "REQUER_ATENCAO"
@@ -388,7 +458,32 @@ if st.session_state["resultados_auditoria"] is not None:
     diferenca = total_auditado - total_exigido_fatura
 
     st.divider()
-    st.subheader("📊 Painel de Conciliação Financeira e Operacional")
+    col_titulo, col_exp_json, col_exp_csv = st.columns([6, 2, 2])
+    with col_titulo:
+        st.subheader("📊 Painel de Conciliação Financeira e Operacional")
+
+    payload_export = montar_payload_exportacao(
+        canhotas_processadas, total_exigido_fatura, valor_total_fatura, nome_fatura_atual
+    )
+    stamp_arq = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    with col_exp_json:
+        st.download_button(
+            "📄 Exportar Log (JSON)",
+            data=json.dumps(payload_export, ensure_ascii=False, indent=2).encode("utf-8"),
+            file_name=f"auditoria_canhotas_{stamp_arq}.json",
+            mime="application/json",
+            use_container_width=True,
+        )
+    with col_exp_csv:
+        df_export = pd.DataFrame(payload_export["itens"])
+        st.download_button(
+            "📊 Exportar Log (CSV)",
+            data=df_export.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"auditoria_canhotas_{stamp_arq}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
 
     m1, m2, m3 = st.columns(3)
     m1.metric("Total Exigido (Fatura)", f"{total_exigido_fatura} un")
@@ -409,14 +504,16 @@ if st.session_state["resultados_auditoria"] is not None:
     df_canhotas = pd.DataFrame(canhotas_processadas)
 
     for colab, group in df_canhotas.groupby("colaborador_oficial"):
-        qtd_total_colab = group["quantidade"].sum()
+        qtd_total_colab = int(group["quantidade_final"].sum())
         media_score = int(round(group["score_ia"].mean()))
         statuses = set(group["status_final"])
+        teve_ajuste_qtd = bool(group["alterado_manual_qtd"].any())
 
         c_nome, c_qtd, c_status, c_acao = st.columns([3, 2, 2.5, 2])
 
         c_nome.write(f"**{colab}**")
-        c_qtd.write(f"**{qtd_total_colab}** item(ns)")
+        sufixo_qtd = " *(ajust.)*" if teve_ajuste_qtd else ""
+        c_qtd.write(f"**{qtd_total_colab}** item(ns){sufixo_qtd}")
 
         if statuses == {"VALIDADO"}:
             c_status.markdown(f"🟢 **Validações OK ({media_score}%)**")
@@ -435,7 +532,28 @@ if st.session_state["resultados_auditoria"] is not None:
                     )
                     item_atual = st.session_state["resultados_auditoria"][real_idx]
 
-                    st.write(f"**Canhota:** `{item_atual['nome_arquivo']}` | **Qtd:** {item_atual['quantidade']} ({item_atual['itens_resumo']})")
+                    st.write(
+                        f"**Canhota:** `{item_atual['nome_arquivo']}` | "
+                        f"**Qtd Final:** {item_atual['quantidade_final']} "
+                        f"(IA: {item_atual['quantidade_ia']}) | {item_atual['itens_resumo']}"
+                    )
+
+                    # Faixa compacta de edição de quantidade (acima do parecer)
+                    q_col1, q_col2 = st.columns([3, 1])
+                    with q_col1:
+                        nova_qtd = st.number_input(
+                            "Qtd corrigida",
+                            min_value=0,
+                            max_value=999,
+                            step=1,
+                            value=int(item_atual["quantidade_final"]),
+                            key=f"qtd_input_{item_atual['id']}",
+                            label_visibility="collapsed",
+                        )
+                    with q_col2:
+                        if st.button("Salvar Qtd", key=f"salvar_qtd_{item_atual['id']}", use_container_width=True):
+                            registrar_override(real_idx, quantidade_final=nova_qtd)
+                            st.rerun()
 
                     badge = {
                         "VALIDADO": f"🟢 Validado ({item_atual['score_ia']}%)",
@@ -462,13 +580,11 @@ if st.session_state["resultados_auditoria"] is not None:
                     b_col1, b_col2 = st.columns(2)
                     with b_col1:
                         if st.button("✅ Confirmar Validação", key=f"conf_val_{item_atual['id']}", type="primary", use_container_width=True):
-                            st.session_state["resultados_auditoria"][real_idx]["status_final"] = "VALIDADO"
-                            st.session_state["resultados_auditoria"][real_idx]["decisao_manual"] = "VALIDADO"
+                            registrar_override(real_idx, status_final="VALIDADO", decisao_manual="VALIDADO")
                             st.rerun()
                     with b_col2:
                         if st.button("❌ Confirmar Invalidação", key=f"conf_inv_{item_atual['id']}", use_container_width=True):
-                            st.session_state["resultados_auditoria"][real_idx]["status_final"] = "INVALIDADO"
-                            st.session_state["resultados_auditoria"][real_idx]["decisao_manual"] = "INVALIDADO"
+                            registrar_override(real_idx, status_final="INVALIDADO", decisao_manual="INVALIDADO")
                             st.rerun()
 
                     st.divider()
