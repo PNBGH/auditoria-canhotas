@@ -1,16 +1,20 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+import io
 import json
 import os
-import time
 import re
+import time
 import unicodedata
-from datetime import datetime, timezone
-import pandas as pd
-from PIL import Image
-import streamlit as st
+
 from google import genai
 from google.genai import types
+import pandas as pd
+from PIL import Image, ImageOps
+from pydantic import BaseModel, Field
+import streamlit as st
 
-st.set_page_config(page_title="Auditoria de Canhotas v2.1", layout="wide")
+st.set_page_config(page_title="Auditoria de Canhotas v2.3", layout="wide")
 st.title("🛡️ Painel de Auditoria Operacional e Grafotécnica")
 
 api_key = st.secrets.get("GEMINI_API_KEY")
@@ -22,10 +26,36 @@ client = genai.Client(api_key=api_key)
 
 PASTA_GABARITOS = "gabaritos"
 EXTENSOES_IMAGEM = (".jpg", ".jpeg", ".png", ".webp")
+MAX_LADO_IMAGEM = 1600
+MAX_BYTES_IMAGEM = 900 * 1024
+MAX_WORKERS_LOTE = 2
 
 # Faixas calibradas de confiança grafotécnica (0% a 100%)
 LIMIAR_VALIDADO = 80   # >= 80%: Validado (verde)
 LIMIAR_ATENCAO = 40    # 40% a 79%: Requer Atenção (amarelo) | < 40%: Invalidado (vermelho)
+
+
+class SchemaFatura(BaseModel):
+    quantidade_total_faturada: int = Field(default=0)
+    valor_total_fatura: float = Field(default=0.0)
+
+
+class ItemCanhota(BaseModel):
+    descricao: str = Field(default="")
+    quantidade: int = Field(default=0)
+
+
+class SchemaLeituraCanhota(BaseModel):
+    colaborador: str = Field(default="N/A")
+    assinatura_cliente_texto: str = Field(default="N/A")
+    itens_lidos: list[ItemCanhota] = Field(default_factory=list)
+    total_pecas_linha: int = Field(default=0)
+    quantidade: int = Field(default=0)
+
+
+class SchemaGrafotecnico(BaseModel):
+    score_confianca: int = Field(default=0, ge=0, le=100)
+    justificativa: str = Field(default="")
 
 
 def normalizar_texto_base(texto):
@@ -36,40 +66,62 @@ def normalizar_texto_base(texto):
     return re.sub(r"\s+", " ", texto_limpo).strip()
 
 
-def normalizar_nome_arquivo(texto):
-    base = normalizar_texto_base(texto)
-    return base.replace(" ", "_") if base else "DESCONHECIDO"
-
-
-def carregar_gabaritos(pasta=PASTA_GABARITOS):
-    """
-    Lê dinamicamente os arquivos de assinatura da pasta /gabaritos.
-    Retorna um dicionário: { "NOME OFICIAL": "caminho/do/arquivo.ext" }
-    """
-    mapa = {}
+def assinatura_pasta_gabaritos(pasta=PASTA_GABARITOS):
     if not os.path.isdir(pasta):
-        return mapa
-
+        return ()
+    assinatura = []
     for arquivo in sorted(os.listdir(pasta)):
         caminho = os.path.join(pasta, arquivo)
         if not os.path.isfile(caminho):
             continue
-        nome_sem_ext, ext = os.path.splitext(arquivo)
+        _, ext = os.path.splitext(arquivo)
         if ext.lower() not in EXTENSOES_IMAGEM:
             continue
+        st_info = os.stat(caminho)
+        assinatura.append((arquivo, st_info.st_size, st_info.st_mtime_ns))
+    return tuple(assinatura)
 
-        nome_oficial = normalizar_texto_base(nome_sem_ext.replace("_", " "))
-        if nome_oficial and nome_oficial not in mapa:
-            mapa[nome_oficial] = caminho
 
-    return mapa
+@st.cache_resource(show_spinner=False)
+def carregar_gabaritos_cacheados(pasta, assinatura_arquivos):
+    """
+    Cacheia os caminhos e imagens PIL em memória, invalidando automaticamente
+    quando qualquer arquivo em /gabaritos é adicionado, alterado ou removido.
+    Suporta 1 amostra principal + amostras extras (ex.: NOME__02.jpg) por colaborador.
+    """
+    mapa_caminhos = {}
+    mapa_amostras = {}
+    mapa_imagens = {}
+
+    if not assinatura_arquivos or not os.path.isdir(pasta):
+        return mapa_caminhos, mapa_amostras, mapa_imagens
+
+    for arquivo, _, _ in assinatura_arquivos:
+        caminho = os.path.join(pasta, arquivo)
+        nome_sem_ext, _ = os.path.splitext(arquivo)
+        nome_base_raw = re.split(r"__|_AMOSTRA_|_VAR_", nome_sem_ext, maxsplit=1)[0]
+        nome_oficial = normalizar_texto_base(nome_base_raw.replace("_", " "))
+        if not nome_oficial:
+            continue
+
+        mapa_amostras.setdefault(nome_oficial, []).append(caminho)
+        if nome_oficial not in mapa_caminhos:
+            mapa_caminhos[nome_oficial] = caminho
+
+        try:
+            with Image.open(caminho) as im:
+                im_rgb = ImageOps.exif_transpose(im).convert("RGB")
+                im_rgb.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                im_rgb.save(buf, format="JPEG", quality=88, optimize=True)
+                mapa_imagens[caminho] = buf.getvalue()
+        except Exception:
+            continue
+
+    return mapa_caminhos, mapa_amostras, mapa_imagens
 
 
 def identificar_colaborador(candidatos_texto, mapa_gabaritos):
-    """
-    Cruza candidatos extraídos (campo Colaborador + assinatura Cliente)
-    com os nomes oficiais carregados da pasta /gabaritos.
-    """
     if isinstance(candidatos_texto, str):
         candidatos_texto = [candidatos_texto]
 
@@ -82,18 +134,15 @@ def identificar_colaborador(candidatos_texto, mapa_gabaritos):
     if not textos_validos:
         return None
 
-    # 1. Correspondência exata
     for norm in textos_validos:
         if norm in mapa_gabaritos:
             return norm
 
-    # 2. Correspondência por inclusão unívoca
     for norm in textos_validos:
         matches = [colab for colab in mapa_gabaritos.keys() if norm in colab or colab in norm]
         if len(matches) == 1:
             return matches[0]
 
-    # 3. Correspondência por interseção de tokens (>= 2 palavras)
     for norm in textos_validos:
         tokens_lidos = set(norm.split())
         if len(tokens_lidos) >= 2:
@@ -107,7 +156,6 @@ def identificar_colaborador(candidatos_texto, mapa_gabaritos):
             if melhor_colab:
                 return melhor_colab
 
-    # 4. Fallback por primeiro nome único na base
     for norm in textos_validos:
         primeiro_token = norm.split()[0]
         if len(primeiro_token) >= 4:
@@ -126,13 +174,44 @@ def classificar_por_score(score):
     return "INVALIDADO"
 
 
-def limpar_e_parsear_json(texto_resposta):
-    if not texto_resposta:
-        raise ValueError("A resposta da API retornou vazia.")
-    texto_limpo = re.sub(r"^```json\s*", "", texto_resposta.strip(), flags=re.MULTILINE)
-    texto_limpo = re.sub(r"^```\s*", "", texto_limpo, flags=re.MULTILINE)
-    texto_limpo = re.sub(r"```$", "", texto_limpo, flags=re.MULTILINE).strip()
-    return json.loads(texto_limpo)
+def preparacao_imagem_condicional(raw_bytes, mime_type):
+    """
+    Aplica normalização EXIF e teto condicional apenas quando excede limites.
+    Retorna (part_completa, part_faixa_assinatura, imagem_preview_bytes).
+    """
+    if mime_type == "application/pdf":
+        part = types.Part.from_bytes(data=raw_bytes, mime_type="application/pdf")
+        return part, part, None
+
+    with Image.open(io.BytesIO(raw_bytes)) as im:
+        img = ImageOps.exif_transpose(im).convert("RGB")
+        w, h = img.size
+        maior_lado = max(w, h)
+
+        if maior_lado > MAX_LADO_IMAGEM or len(raw_bytes) > MAX_BYTES_IMAGEM:
+            img_proc = img.copy()
+            img_proc.thumbnail((MAX_LADO_IMAGEM, MAX_LADO_IMAGEM), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img_proc.save(buf, format="JPEG", quality=88, optimize=True)
+            bytes_proc = buf.getvalue()
+        else:
+            img_proc = img
+            bytes_proc = raw_bytes
+
+        # Faixa inferior ampla (cobre assinatura em "Cliente" e eventual deslocamento em "TOTAL DE PEÇAS")
+        top_y = int(img_proc.height * 0.45)
+        roi_ass = img_proc.crop((0, top_y, img_proc.width, img_proc.height))
+        buf_roi = io.BytesIO()
+        roi_ass.save(buf_roi, format="JPEG", quality=90, optimize=True)
+
+        mime_proc = "image/jpeg" if (maior_lado > MAX_LADO_IMAGEM or len(raw_bytes) > MAX_BYTES_IMAGEM) else (mime_type or "image/jpeg")
+        part_full = types.Part.from_bytes(data=bytes_proc, mime_type=mime_proc)
+        part_roi = types.Part.from_bytes(data=buf_roi.getvalue(), mime_type="image/jpeg")
+
+        buf_prev = io.BytesIO()
+        img_proc.thumbnail((900, 900), Image.Resampling.LANCZOS)
+        img_proc.save(buf_prev, format="JPEG", quality=82, optimize=True)
+        return part_full, part_roi, buf_prev.getvalue()
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -141,50 +220,180 @@ def obter_modelos_candidatos_cacheados(_client):
         "gemini-2.0-flash",
         "gemini-2.0-flash-lite",
         "gemini-1.5-flash",
-        "gemini-1.5-pro"
     ]
-    modelos_detectados = []
     try:
+        detectados = []
         for m in _client.models.list():
-            nome = getattr(m, "name", "") or getattr(m, "model_id", "")
-            nome_limpo = nome.replace("models/", "")
+            nome = (getattr(m, "name", "") or getattr(m, "model_id", "")).replace("models/", "")
             methods = getattr(m, "supported_generation_methods", []) or getattr(m, "supported_actions", [])
-            if not methods or "generateContent" in str(methods):
-                if nome_limpo and "gemini" in nome_limpo and nome_limpo not in modelos_detectados:
-                    modelos_detectados.append(nome_limpo)
+            if (not methods or "generateContent" in str(methods)) and "gemini" in nome and nome not in detectados:
+                detectados.append(nome)
+        return detectados + [m for m in modelos_prioritarios if m not in detectados]
     except Exception:
-        pass
-
-    lista_final = modelos_detectados + [m for m in modelos_prioritarios if m not in modelos_detectados]
-    return lista_final if lista_final else modelos_prioritarios
+        return modelos_prioritarios
 
 
-def processar_com_fallback(client, prompt, contents):
-    modelos_candidatos = obter_modelos_candidatos_cacheados(client)
+def chamar_gemini_estruturado(client, prompt, contents, schema_cls):
+    modelos = obter_modelos_candidatos_cacheados(client)
     erros = []
 
-    for modelo in modelos_candidatos:
-        for tentativa in range(2):
+    for modelo in modelos:
+        for tentativa in range(3):
             try:
-                response = client.models.generate_content(
+                resp = client.models.generate_content(
                     model=modelo,
                     contents=[prompt] + contents,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        temperature=0.0  # TRAVAMENTO DETERMINÍSTICO (Zero variabilidade)
+                        response_schema=schema_cls,
+                        temperature=0.0,
                     ),
                 )
-                return limpar_e_parsear_json(response.text)
+                if getattr(resp, "parsed", None) is not None:
+                    return resp.parsed.model_dump()
+                texto = re.sub(r"^```json\s*|\s*```$", "", (resp.text or "").strip(), flags=re.MULTILINE)
+                return schema_cls.model_validate(json.loads(texto)).model_dump()
             except Exception as err:
                 msg = str(err)
                 erros.append(f"[{modelo}] {msg}")
-                if any(code in msg for code in ["503", "429", "RESOURCE_EXHAUSTED"]):
-                    time.sleep(2 * (tentativa + 1))
+                if any(code in msg for code in ("429", "503", "RESOURCE_EXHAUSTED")):
+                    espera = (2 ** tentativa) + (0.25 * (tentativa + 1))
+                    time.sleep(espera)
                     continue
                 if "404" in msg or "NOT_FOUND" in msg:
                     break
                 break
-    raise RuntimeError("Falha na comunicação com a API Gemini:\n" + "\n".join(erros))
+    raise RuntimeError("Falha na API Gemini:\n" + "\n".join(erros))
+
+
+def conciliar_quantidade_deterministica(itens_lidos, total_linha, qtd_raw):
+    soma_itens = sum(max(0, int(i.get("quantidade", 0))) for i in itens_lidos if isinstance(i, dict))
+    total_linha = max(0, int(total_linha or 0))
+    qtd_raw = max(0, int(qtd_raw or 0))
+
+    conflito_aritmetico = False
+    if soma_itens > 0 and total_linha > 0 and soma_itens != total_linha:
+        conflito_aritmetico = True
+
+    if total_linha > 0:
+        qtd_base = total_linha
+    elif soma_itens > 0:
+        qtd_base = soma_itens
+    elif qtd_raw > 0:
+        qtd_base = qtd_raw
+    else:
+        qtd_base = 0
+
+    sem_leitura = (qtd_base == 0 and not itens_lidos)
+    return qtd_base, soma_itens, conflito_aritmetico, sem_leitura
+
+
+def auditar_uma_canhota(idx_c, arquivo_info, lista_referencia_prompt, mapa_caminhos, mapa_amostras, mapa_imagens):
+    nome_arquivo, mime_type, raw_bytes = arquivo_info
+    part_full, part_roi, preview_bytes = preparacao_imagem_condicional(raw_bytes, mime_type)
+
+    prompt_leitura = f"""
+    Analise esta canhota da "LIECO LAVANDERIA INDUSTRIAL" focando EXCLUSIVAMENTE na estrutura da tabela e na identificação do signatário.
+    Ignore número de controle (Nº), data, horário e código SPT/OS.
+
+    1. QUANTIDADE (COLUNA "QUANT." + COLUNA "DESCRIÇÃO" À DIREITA):
+       - Números com zero à esquerda (ex.: "01" = 1, "02" = 2, "04" = 4).
+       - Um traço vertical contínuo em linhas vazias vale 0 (nunca conte como 1).
+       - Leia também o valor numérico na linha "TOTAL DE PEÇAS".
+    2. IDENTIFICAÇÃO DO COLABORADOR:
+       - Leia "Colaborador:" e a assinatura sobre "Cliente" (ou deslocada em "TOTAL DE PEÇAS").
+
+    RELAÇÃO OFICIAL DE COLABORADORES:
+    {lista_referencia_prompt}
+    """
+    res_leitura = chamar_gemini_estruturado(client, prompt_leitura, [part_full], SchemaLeituraCanhota)
+
+    nome_lido = res_leitura.get("colaborador", "N/A")
+    ass_cliente = res_leitura.get("assinatura_cliente_texto", "N/A")
+    colaborador_oficial = identificar_colaborador([nome_lido, ass_cliente], mapa_caminhos)
+
+    itens_lidos = res_leitura.get("itens_lidos", []) or []
+    qtd_base, soma_itens, conflito_aritmetico, sem_leitura = conciliar_quantidade_deterministica(
+        itens_lidos, res_leitura.get("total_pecas_linha", 0), res_leitura.get("quantidade", 0)
+    )
+
+    itens_formatados = ", ".join(
+        f"{int(i.get('quantidade', 0))}x {str(i.get('descricao', '')).strip()}"
+        for i in itens_lidos
+        if isinstance(i, dict) and int(i.get("quantidade", 0)) > 0
+    ) or f"{qtd_base}x Total de Peças"
+
+    score_ia = 0
+    status_ia = "INVALIDADO"
+    detalhe_grafotecnico = "Colaborador não identificado ou sem imagem de referência na pasta /gabaritos."
+    gabarito_path = None
+
+    if colaborador_oficial and colaborador_oficial in mapa_amostras:
+        amostras = mapa_amostras[colaborador_oficial]
+        gabarito_path = mapa_caminhos.get(colaborador_oficial)
+        amostra_principal = amostras[0]
+        bytes_gab_1 = mapa_imagens.get(amostra_principal)
+
+        if bytes_gab_1:
+            part_gab_1 = types.Part.from_bytes(data=bytes_gab_1, mime_type="image/jpeg")
+            prompt_grafo = f"""
+            Você é um perito grafotécnico automatizado.
+            Compare a assinatura do cliente na canhota (faixa inferior, incluindo possível deslocamento em TOTAL DE PEÇAS)
+            com a assinatura de referência de {colaborador_oficial}. Ignore a rubrica sobre "Lieco".
+            0: ausência/outra pessoa | 1-39: divergência acentuada | 40-79: dúvida/abreviação/borrão | 80-100: mesmo punho.
+            """
+            res_grafo = chamar_gemini_estruturado(
+                client, prompt_grafo, [part_roi, part_gab_1], SchemaGrafotecnico
+            )
+            score_ia = max(0, min(100, int(res_grafo.get("score_confianca", 0))))
+            detalhe_grafotecnico = res_grafo.get("justificativa", "")
+
+            # Cascata 1 -> 3: aciona amostras extras apenas na zona cinzenta ou com conflito aritmético
+            extras_bytes = [mapa_imagens[p] for p in amostras[1:3] if p in mapa_imagens]
+            if extras_bytes and (LIMIAR_ATENCAO <= score_ia < LIMIAR_VALIDADO or conflito_aritmetico):
+                parts_extras = [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in extras_bytes]
+                res_grafo_2 = chamar_gemini_estruturado(
+                    client,
+                    prompt_grafo + "\nConsidere todas as amostras de referência fornecidas para reduzir falsos negativos.",
+                    [part_full, part_gab_1] + parts_extras,
+                    SchemaGrafotecnico,
+                )
+                score_2 = max(0, min(100, int(res_grafo_2.get("score_confianca", score_ia))))
+                if score_2 > score_ia:
+                    score_ia = score_2
+                    detalhe_grafotecnico = f"[Cascata 1→3] {res_grafo_2.get('justificativa', detalhe_grafotecnico)}"
+
+            status_ia = classificar_por_score(score_ia)
+
+    # Gate determinístico: nunca esconde conflito de soma ou leitura vazia como VALIDADO automático
+    if conflito_aritmetico or sem_leitura:
+        status_ia = "REQUER_ATENCAO"
+        motivo = (
+            f"Conflito aritmético: soma linhas={soma_itens} vs TOTAL DE PEÇAS={res_leitura.get('total_pecas_linha', 0)}."
+            if conflito_aritmetico
+            else "Leitura numérica vazia/ambígua (requer conferência manual)."
+        )
+        detalhe_grafotecnico = f"{detalhe_grafotecnico} | {motivo}"
+
+    return {
+        "id": f"canhota_{idx_c}_{nome_arquivo}",
+        "nome_arquivo": nome_arquivo,
+        "colaborador_lido": nome_lido if ass_cliente in {"", "N/A", None} else f"{nome_lido} ({ass_cliente})",
+        "colaborador_oficial": colaborador_oficial if colaborador_oficial else "NÃO CADASTRADO",
+        "quantidade_ia": qtd_base,
+        "quantidade_final": qtd_base,
+        "quantidade": qtd_base,
+        "alterado_manual_qtd": False,
+        "itens_resumo": itens_formatados,
+        "score_ia": score_ia,
+        "status_ia": status_ia,
+        "status_final": status_ia,
+        "decisao_manual": None,
+        "timestamp_override": None,
+        "detalhe_grafotecnico": detalhe_grafotecnico,
+        "imagem_original": preview_bytes,
+        "gabarito_path": gabarito_path,
+    }
 
 
 def registrar_override(idx, status_final=None, quantidade_final=None, decisao_manual=None):
@@ -240,9 +449,8 @@ def montar_payload_exportacao(canhotas, total_fatura, valor_fatura, nome_fatura)
     }
 
 
-# Estado persistente para override manual em tempo real
 if "resultados_auditoria" not in st.session_state:
-    st.session_state["resultados_auditoria"] = None
+    st.session_state["resultados_auditoria"] = []
 if "total_exigido_fatura" not in st.session_state:
     st.session_state["total_exigido_fatura"] = 0
 if "valor_total_fatura" not in st.session_state:
@@ -250,8 +458,9 @@ if "valor_total_fatura" not in st.session_state:
 if "nome_fatura_atual" not in st.session_state:
     st.session_state["nome_fatura_atual"] = ""
 
-mapa_gabaritos = carregar_gabaritos(PASTA_GABARITOS)
-colaboradores_ativos = sorted(mapa_gabaritos.keys())
+assinatura_gab = assinatura_pasta_gabaritos(PASTA_GABARITOS)
+mapa_caminhos, mapa_amostras, mapa_imagens = carregar_gabaritos_cacheados(PASTA_GABARITOS, assinatura_gab)
+colaboradores_ativos = sorted(mapa_caminhos.keys())
 
 with st.sidebar:
     st.subheader("📁 Base de Gabaritos Ativa")
@@ -260,7 +469,8 @@ with st.sidebar:
     if colaboradores_ativos:
         with st.expander("Ver colaboradores carregados"):
             for c in colaboradores_ativos:
-                st.write(f"• {c} (`{os.path.basename(mapa_gabaritos[c])}`)")
+                n_amostras = len(mapa_amostras.get(c, []))
+                st.write(f"• {c} ({n_amostras} amostra(s))")
     else:
         st.warning("Nenhum gabarito encontrado na pasta.")
 
@@ -272,178 +482,91 @@ with st.sidebar:
         f"- 🔴 **Invalidado:** `< {LIMIAR_ATENCAO}%`"
     )
 
-# Interface de Entrada
 col1, col2 = st.columns(2)
 with col1:
-    canhotas_files = st.file_uploader("1. Lote de Canhotas (PDF ou Imagem)", type=["pdf", "png", "jpg", "jpeg"], accept_multiple_files=True)
+    canhotas_files = st.file_uploader(
+        "1. Remessa de Canhotas (50–70 ideal)",
+        type=["pdf", "png", "jpg", "jpeg", "webp"],
+        accept_multiple_files=True,
+    )
 with col2:
-    fatura_file = st.file_uploader("2. Fatura / Relatório Mensal", type=["pdf", "png", "jpg", "jpeg"])
+    fatura_file = st.file_uploader("2. Fatura / Relatório Mensal", type=["pdf", "png", "jpg", "jpeg", "webp"])
+
+acumular_remessa = st.checkbox("Acumular com resultados já auditados nesta sessão", value=True)
 
 if st.button("🚀 Executar Auditoria", type="primary"):
     if not canhotas_files or not fatura_file:
         st.warning("Envie as canhotas e a fatura para iniciar.")
-    elif not mapa_gabaritos:
+    elif not mapa_caminhos:
         st.error(f"Nenhuma assinatura de referência encontrada em `{PASTA_GABARITOS}/`.")
     else:
         try:
-            # Etapa 1: Leitura da Fatura
             with st.spinner("Analisando Fatura e extraindo totais declarados..."):
                 fatura_file.seek(0)
+                fatura_bytes = fatura_file.read()
                 if fatura_file.type == "application/pdf":
-                    fatura_contents = [types.Part.from_bytes(data=fatura_file.read(), mime_type="application/pdf")]
+                    fatura_contents = [types.Part.from_bytes(data=fatura_bytes, mime_type="application/pdf")]
                 else:
-                    fatura_contents = [Image.open(fatura_file)]
+                    part_fat, _, _ = preparacao_imagem_condicional(fatura_bytes, fatura_file.type or "image/jpeg")
+                    fatura_contents = [part_fat]
 
-                prompt_fatura = """
-                Analise o relatório/fatura mensal e extraia o TOTAL GERAL DE PEÇAS/SERVIÇOS FATURADOS (somatório de todas as quantidades de itens do documento).
-
-                Responda exclusivamente no formato JSON estrito:
-                {
-                    "quantidade_total_faturada": 0,
-                    "valor_total_fatura": 0.0
-                }
-                """
-                dados_fatura = processar_com_fallback(client, prompt_fatura, fatura_contents)
+                prompt_fatura = (
+                    "Analise o relatório/fatura mensal e extraia o TOTAL GERAL DE PEÇAS/SERVIÇOS FATURADOS "
+                    "(somatório de todas as quantidades de itens do documento) e o valor total."
+                )
+                dados_fatura = chamar_gemini_estruturado(client, prompt_fatura, fatura_contents, SchemaFatura)
                 st.session_state["total_exigido_fatura"] = int(dados_fatura.get("quantidade_total_faturada", 0))
                 st.session_state["valor_total_fatura"] = float(dados_fatura.get("valor_total_fatura", 0.0) or 0.0)
                 st.session_state["nome_fatura_atual"] = fatura_file.name
 
-            # Etapa 2: Leitura e Perícia das Canhotas
-            with st.spinner(f"Auditando lote de {len(canhotas_files)} canhotas..."):
-                canhotas_processadas = []
-                lista_referencia_prompt = "\n".join(f"- {nome}" for nome in colaboradores_ativos)
-                barra = st.progress(0.0, text="Iniciando auditoria das canhotas...")
+            if not acumular_remessa:
+                st.session_state["resultados_auditoria"] = []
 
-                for idx_c, c_file in enumerate(canhotas_files):
-                    barra.progress(idx_c / len(canhotas_files), text=f"Auditando {c_file.name} ({idx_c + 1}/{len(canhotas_files)})...")
-                    c_file.seek(0)
-                    if c_file.type == "application/pdf":
-                        c_contents = [types.Part.from_bytes(data=c_file.read(), mime_type="application/pdf")]
-                        imagem_preview = None
+            existentes_por_nome = {item["nome_arquivo"]: i for i, item in enumerate(st.session_state["resultados_auditoria"])}
+            lista_referencia_prompt = "\n".join(f"- {nome}" for nome in colaboradores_ativos)
+
+            payload_arquivos = []
+            for idx_c, c_file in enumerate(canhotas_files):
+                c_file.seek(0)
+                payload_arquivos.append((idx_c, (c_file.name, c_file.type or "image/jpeg", c_file.read())))
+
+            barra = st.progress(0.0, text=f"Auditando remessa ({len(payload_arquivos)} canhotas)...")
+            concluidos = 0
+            total_lote = len(payload_arquivos)
+
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS_LOTE) as pool:
+                futuros = {
+                    pool.submit(
+                        auditar_uma_canhota,
+                        idx_c,
+                        arq_info,
+                        lista_referencia_prompt,
+                        mapa_caminhos,
+                        mapa_amostras,
+                        mapa_imagens,
+                    ): arq_info[0]
+                    for idx_c, arq_info in payload_arquivos
+                }
+
+                for futuro in as_completed(futuros):
+                    resultado = futuro.result()
+                    nome_arq = resultado["nome_arquivo"]
+                    if nome_arq in existentes_por_nome:
+                        st.session_state["resultados_auditoria"][existentes_por_nome[nome_arq]] = resultado
                     else:
-                        img = Image.open(c_file)
-                        c_contents = [img]
-                        imagem_preview = img
+                        st.session_state["resultados_auditoria"].append(resultado)
+                        existentes_por_nome[nome_arq] = len(st.session_state["resultados_auditoria"]) - 1
 
-                    prompt_leitura = f"""
-                    Analise esta canhota da "LIECO LAVANDERIA INDUSTRIAL" focando EXCLUSIVAMENTE na estrutura da tabela e na identificação do signatário.
-                    Ignore número de controle (Nº), data, horário e código SPT/OS.
+                    concluidos += 1
+                    barra.progress(concluidos / total_lote, text=f"Concluídas {concluidos}/{total_lote} canhotas...")
 
-1. QUANTIDADE (COLUNA "QUANT." + COLUNA "DESCRIÇÃO" À DIREITA):
-  - Cada linha possui uma quantidade na coluna "QUANT." associada diretamente à descrição à direita ("Macacão Brim", "Calça Brim", "Camisa Brim", "Camisa", "Costura", "T. Velcro", "T. Zíper").
-  - Números costumam vir com zero à esquerda (ex.: "01" = 1, "02" = 2, "04" = 4).
-  - REGRA ANTI-RUÍDO: Um traço vertical contínuo riscando linhas vazias na coluna "QUANT." é apenas anulação de espaço em branco (0). Nunca o conte como "1".
-  - Leia também o valor numérico na linha "TOTAL DE PEÇAS".
-
-2. IDENTIFICAÇÃO DO COLABORADOR:
-- Leia o campo "Colaborador:" e também a assinatura sobre "Cliente" (canto inferior direito ou deslocada na linha "TOTAL DE PEÇAS").
-  - Associe ao nome mais compatível da relação oficial abaixo ou retorne "N/A".
-
-                    RELAÇÃO OFICIAL DE COLABORADORES (BASE DE GABARITOS):
-                    {lista_referencia_prompt}
-
-                    Responda exclusivamente no formato JSON estrito:
-                    {{
-                        "colaborador": "NOME DO COLABORADOR OU N/A",
-                        "assinatura_cliente_texto": "NOME LIDO NA ASSINATURA CLIENTE OU N/A",
-                        "itens_lidos": [
-                            {{"descricao": "Macacão Brim", "quantidade": 0}}
-                        ],
-                        "total_pecas_linha": 0,
-                        "quantidade": 0
-                    }}
-                    """
-                    res_leitura = processar_com_fallback(client, prompt_leitura, c_contents)
-
-                    nome_lido = res_leitura.get("colaborador", "N/A")
-                    ass_cliente = res_leitura.get("assinatura_cliente_texto", "N/A")
-                    colaborador_oficial = identificar_colaborador([nome_lido, ass_cliente], mapa_gabaritos)
-
-                    itens_lidos = res_leitura.get("itens_lidos", []) or []
-                    soma_itens = sum(int(i.get("quantidade", 0)) for i in itens_lidos if isinstance(i, dict))
-                    total_linha = int(res_leitura.get("total_pecas_linha", 0))
-                    qtd_raw = int(res_leitura.get("quantidade", 0))
-
-                    # Prioriza TOTAL DE PEÇAS quando informado; senão soma linhas; senão campo quantidade
-                    if total_linha > 0:
-                        qtd_item = total_linha
-                    elif soma_itens > 0:
-                        qtd_item = soma_itens
-                    elif qtd_raw > 0:
-                        qtd_item = qtd_raw
-                    else:
-                        qtd_item = 1
-
-                    itens_formatados = ", ".join(
-                        f"{int(i.get('quantidade', 0))}x {i.get('descricao', '').strip()}"
-                        for i in itens_lidos
-                        if isinstance(i, dict) and int(i.get("quantidade", 0)) > 0
-                    ) or f"{qtd_item}x Total de Peças"
-
-                    score_ia = 0
-                    status_ia = "INVALIDADO"
-                    detalhe_grafotecnico = "Colaborador não identificado ou sem imagem de referência na pasta /gabaritos."
-                    gabarito_path = None
-
-                    if colaborador_oficial and colaborador_oficial in mapa_gabaritos:
-                        gabarito_path = mapa_gabaritos[colaborador_oficial]
-                        if os.path.exists(gabarito_path):
-                            gabarito_img = Image.open(gabarito_path)
-
-                            prompt_grafotecnico = f"""
-                            Você é um perito grafotécnico automatizado.
-                            Compare a ASSINATURA manuscrita do cliente na canhota (normalmente sobre "Cliente" no canto inferior direito, mas aceite também se estiver deslocada na linha "TOTAL DE PEÇAS") com a ASSINATURA DO GABARITO DE REFERÊNCIA (segunda imagem).
-                            Ignore a rubrica sobre "Lieco" (canto inferior esquerdo).
-
-                            Colaborador de referência: {colaborador_oficial}
-
-                            DEFINA "score_confianca" DE 0 A 100 COM BASE NA ESTRUTURA MORFOLÓGICA:
-- 90 a 100: Mesma estrutura, proporção, inclinação e formação das letras do mesmo punho escritor (100 apenas quando a correspondência é plena e nítida).
-- 75 a 89: Mesmo punho escritor com variações naturais de pressa, espaço, caneta ou iluminação/foto.
-- 40 a 74: Semelhança parcial, abreviação, borrão ou dúvida que exige revisão humana.
-- 1 a 39: Divergência acentuada de traçado/caligrafia em relação ao gabarito.
-- 0: Ausência de assinatura do cliente ou assinatura claramente de outra pessoa.
-
-                            Responda exclusivamente em JSON estrito:
-                            {{
-                                "score_confianca": 0,
-                                "justificativa": "resumo objetivo dos traços e convergências/divergências observadas"
-                            }}
-                            """
-                            res_grafo = processar_com_fallback(client, prompt_grafotecnico, c_contents + [gabarito_img])
-                            score_ia = max(0, min(100, int(res_grafo.get("score_confianca", 0))))
-                            status_ia = classificar_por_score(score_ia)
-                            detalhe_grafotecnico = res_grafo.get("justificativa", "")
-
-                    canhotas_processadas.append({
-                        "id": f"canhota_{idx_c}_{c_file.name}",
-                        "nome_arquivo": c_file.name,
-                        "colaborador_lido": nome_lido if ass_cliente in {"", "N/A", None} else f"{nome_lido} ({ass_cliente})",
-                        "colaborador_oficial": colaborador_oficial if colaborador_oficial else "NÃO CADASTRADO",
-                        "quantidade_ia": qtd_item,
-                        "quantidade_final": qtd_item,
-                        "quantidade": qtd_item,
-                        "alterado_manual_qtd": False,
-                        "itens_resumo": itens_formatados,
-                        "score_ia": score_ia,
-                        "status_ia": status_ia,
-                        "status_final": status_ia,
-                        "decisao_manual": None,
-                        "timestamp_override": None,
-                        "detalhe_grafotecnico": detalhe_grafotecnico,
-                        "imagem_original": imagem_preview,
-                        "gabarito_path": gabarito_path
-                    })
-
-                barra.progress(1.0, text="Auditoria concluída.")
-                st.session_state["resultados_auditoria"] = canhotas_processadas
+            barra.progress(1.0, text="Auditoria da remessa concluída.")
 
         except Exception as e:
             st.error("Erro durante a execução da auditoria:")
             st.code(str(e))
 
-# Renderização do Painel (com recálculo automático após decisão manual ou edição de quantidade)
-if st.session_state["resultados_auditoria"] is not None:
+if st.session_state["resultados_auditoria"]:
     canhotas_processadas = st.session_state["resultados_auditoria"]
     total_exigido_fatura = st.session_state["total_exigido_fatura"]
     valor_total_fatura = st.session_state["valor_total_fatura"]
@@ -538,7 +661,6 @@ if st.session_state["resultados_auditoria"] is not None:
                         f"(IA: {item_atual['quantidade_ia']}) | {item_atual['itens_resumo']}"
                     )
 
-                    # Faixa compacta de edição de quantidade (acima do parecer)
                     q_col1, q_col2 = st.columns([3, 1])
                     with q_col1:
                         nova_qtd = st.number_input(
@@ -558,7 +680,7 @@ if st.session_state["resultados_auditoria"] is not None:
                     badge = {
                         "VALIDADO": f"🟢 Validado ({item_atual['score_ia']}%)",
                         "REQUER_ATENCAO": f"🟡 Requer Atenção ({item_atual['score_ia']}%)",
-                        "INVALIDADO": f"🔴 Invalidado ({item_atual['score_ia']}%)"
+                        "INVALIDADO": f"🔴 Invalidado ({item_atual['score_ia']}%)",
                     }[item_atual["status_final"]]
 
                     obs_decisao = f" *(Manual: {item_atual['decisao_manual']})*" if item_atual["decisao_manual"] else " *(Automático IA)*"
