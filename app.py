@@ -14,7 +14,7 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 import streamlit as st
 
-st.set_page_config(page_title="Auditoria de Canhotas v2.3", layout="wide")
+st.set_page_config(page_title="Auditoria de Canhotas v2.4", layout="wide")
 st.title("🛡️ Painel de Auditoria Operacional e Grafotécnica")
 
 api_key = st.secrets.get("GEMINI_API_KEY")
@@ -48,6 +48,8 @@ class ItemCanhota(BaseModel):
 class SchemaLeituraCanhota(BaseModel):
     colaborador: str = Field(default="N/A")
     assinatura_cliente_texto: str = Field(default="N/A")
+    texto_quant_linhas: list[str] = Field(default_factory=list)
+    texto_total_pecas: str = Field(default="")
     itens_lidos: list[ItemCanhota] = Field(default_factory=list)
     total_pecas_linha: int = Field(default=0)
     quantidade: int = Field(default=0)
@@ -177,18 +179,19 @@ def classificar_por_score(score):
 def preparacao_imagem_condicional(raw_bytes, mime_type):
     """
     Aplica normalização EXIF e teto condicional apenas quando excede limites.
-    Retorna (part_completa, part_faixa_assinatura, imagem_preview_bytes).
+    Retorna (part_completa, part_faixa_assinatura, part_roi_quant, imagem_preview_bytes).
     """
     if mime_type == "application/pdf":
         part = types.Part.from_bytes(data=raw_bytes, mime_type="application/pdf")
-        return part, part, None
+        return part, part, part, None
 
     with Image.open(io.BytesIO(raw_bytes)) as im:
         img = ImageOps.exif_transpose(im).convert("RGB")
         w, h = img.size
         maior_lado = max(w, h)
+        redimensionou = maior_lado > MAX_LADO_IMAGEM or len(raw_bytes) > MAX_BYTES_IMAGEM
 
-        if maior_lado > MAX_LADO_IMAGEM or len(raw_bytes) > MAX_BYTES_IMAGEM:
+        if redimensionou:
             img_proc = img.copy()
             img_proc.thumbnail((MAX_LADO_IMAGEM, MAX_LADO_IMAGEM), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
@@ -204,14 +207,26 @@ def preparacao_imagem_condicional(raw_bytes, mime_type):
         buf_roi = io.BytesIO()
         roi_ass.save(buf_roi, format="JPEG", quality=90, optimize=True)
 
-        mime_proc = "image/jpeg" if (maior_lado > MAX_LADO_IMAGEM or len(raw_bytes) > MAX_BYTES_IMAGEM) else (mime_type or "image/jpeg")
+        # Recorte automático proporcional da coluna QUANT. + DESCRIÇÃO + TOTAL DE PEÇAS
+        roi_quant = img_proc.crop((
+            0,
+            int(img_proc.height * 0.28),
+            int(img_proc.width * 0.62),
+            int(img_proc.height * 0.85),
+        ))
+        buf_quant = io.BytesIO()
+        roi_quant.save(buf_quant, format="JPEG", quality=92, optimize=True)
+
+        mime_proc = "image/jpeg" if redimensionou else (mime_type or "image/jpeg")
         part_full = types.Part.from_bytes(data=bytes_proc, mime_type=mime_proc)
         part_roi = types.Part.from_bytes(data=buf_roi.getvalue(), mime_type="image/jpeg")
+        part_quant = types.Part.from_bytes(data=buf_quant.getvalue(), mime_type="image/jpeg")
 
         buf_prev = io.BytesIO()
-        img_proc.thumbnail((900, 900), Image.Resampling.LANCZOS)
-        img_proc.save(buf_prev, format="JPEG", quality=82, optimize=True)
-        return part_full, part_roi, buf_prev.getvalue()
+        img_prev = img_proc.copy()
+        img_prev.thumbnail((900, 900), Image.Resampling.LANCZOS)
+        img_prev.save(buf_prev, format="JPEG", quality=82, optimize=True)
+        return part_full, part_roi, part_quant, buf_prev.getvalue()
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -266,16 +281,45 @@ def chamar_gemini_estruturado(client, prompt, contents, schema_cls):
     raise RuntimeError("Falha na API Gemini:\n" + "\n".join(erros))
 
 
-def conciliar_quantidade_deterministica(itens_lidos, total_linha, qtd_raw):
+def parse_literal_inteiro(texto_literal, fallback_int):
+    raw = str(texto_literal or "").strip()
+    if not raw or raw in {"|", "/", "-", "\\", "—"}:
+        return max(0, int(fallback_int or 0)), False
+    limpo = re.sub(r"[^0-9]", "", raw)
+    if limpo:
+        # Evita inversão clássica de zero à esquerda em "01" / "02" / "03" / "04" / "05"
+        if len(limpo) == 2 and limpo.endswith("0") and limpo[0] in {"1", "2", "3", "4", "5"}:
+            return int(limpo[0]), False
+        return int(limpo), True
+    return max(0, int(fallback_int or 0)), False
+
+
+def calcular_score_ocr(itens_lidos, total_linha, qtd_final, literal_ok, conflito_aritmetico):
+    score = 95 if literal_ok else 60
+    if conflito_aritmetico:
+        score = min(score, 45)
+    linhas_com_qtd = sum(1 for i in (itens_lidos or []) if int(i.get("quantidade", 0)) > 0)
+    if linhas_com_qtd <= 1 and qtd_final >= 5 and total_linha >= 5:
+        score = min(score, 55)
+    return max(0, min(100, score))
+
+
+def conciliar_quantidade_deterministica(itens_lidos, total_linha, qtd_raw, texto_total_pecas=""):
     soma_itens = sum(max(0, int(i.get("quantidade", 0))) for i in itens_lidos if isinstance(i, dict))
     total_linha = max(0, int(total_linha or 0))
     qtd_raw = max(0, int(qtd_raw or 0))
 
+    qtd_lit, lit_ok = parse_literal_inteiro(texto_total_pecas, total_linha)
+
     conflito_aritmetico = False
     if soma_itens > 0 and total_linha > 0 and soma_itens != total_linha:
         conflito_aritmetico = True
+    if lit_ok and total_linha > 0 and qtd_lit != total_linha:
+        conflito_aritmetico = True
 
-    if total_linha > 0:
+    if lit_ok and qtd_lit > 0:
+        qtd_base = qtd_lit
+    elif total_linha > 0:
         qtd_base = total_linha
     elif soma_itens > 0:
         qtd_base = soma_itens
@@ -285,37 +329,70 @@ def conciliar_quantidade_deterministica(itens_lidos, total_linha, qtd_raw):
         qtd_base = 0
 
     sem_leitura = (qtd_base == 0 and not itens_lidos)
-    return qtd_base, soma_itens, conflito_aritmetico, sem_leitura
+    score_ocr = calcular_score_ocr(itens_lidos, total_linha, qtd_base, lit_ok, conflito_aritmetico)
+    return qtd_base, soma_itens, conflito_aritmetico, sem_leitura, score_ocr, lit_ok
 
 
 def auditar_uma_canhota(idx_c, arquivo_info, lista_referencia_prompt, mapa_caminhos, mapa_amostras, mapa_imagens):
     nome_arquivo, mime_type, raw_bytes = arquivo_info
-    part_full, part_roi, preview_bytes = preparacao_imagem_condicional(raw_bytes, mime_type)
+    part_full, part_roi, part_quant, preview_bytes = preparacao_imagem_condicional(raw_bytes, mime_type)
 
     prompt_leitura = f"""
     Analise esta canhota da "LIECO LAVANDERIA INDUSTRIAL" focando EXCLUSIVAMENTE na estrutura da tabela e na identificação do signatário.
     Ignore número de controle (Nº), data, horário e código SPT/OS.
 
+    ATENÇÃO AOS ERROS FREQUENTES:
+    - Leia os dígitos SEMPRE da esquerda para a direita: "01" significa 1 (NUNCA 10).
+    - O número 1 manuscrito costuma ter base reta ou perna inclinada; jamais confunda com "5".
+    - Ignore completamente qualquer número fora da coluna QUANT. e da linha TOTAL DE PEÇAS (como SPT 05, Nº ou Data).
+    - Um traço vertical contínuo atravessando linhas vazias vale 0 (nunca conte como 1).
+
     1. QUANTIDADE (COLUNA "QUANT." + COLUNA "DESCRIÇÃO" À DIREITA):
-       - Números com zero à esquerda (ex.: "01" = 1, "02" = 2, "04" = 4).
-       - Um traço vertical contínuo em linhas vazias vale 0 (nunca conte como 1).
-       - Leia também o valor numérico na linha "TOTAL DE PEÇAS".
+       - Preencha "texto_quant_linhas" com o texto literal manuscrito em cada linha.
+       - Preencha "texto_total_pecas" com o texto literal da linha "TOTAL DE PEÇAS" (ex.: "01").
     2. IDENTIFICAÇÃO DO COLABORADOR:
        - Leia "Colaborador:" e a assinatura sobre "Cliente" (ou deslocada em "TOTAL DE PEÇAS").
 
     RELAÇÃO OFICIAL DE COLABORADORES:
     {lista_referencia_prompt}
     """
-    res_leitura = chamar_gemini_estruturado(client, prompt_leitura, [part_full], SchemaLeituraCanhota)
+    contents_leitura = [part_full] if mime_type == "application/pdf" else [part_quant, part_full]
+    res_leitura = chamar_gemini_estruturado(client, prompt_leitura, contents_leitura, SchemaLeituraCanhota)
 
     nome_lido = res_leitura.get("colaborador", "N/A")
     ass_cliente = res_leitura.get("assinatura_cliente_texto", "N/A")
     colaborador_oficial = identificar_colaborador([nome_lido, ass_cliente], mapa_caminhos)
 
     itens_lidos = res_leitura.get("itens_lidos", []) or []
-    qtd_base, soma_itens, conflito_aritmetico, sem_leitura = conciliar_quantidade_deterministica(
-        itens_lidos, res_leitura.get("total_pecas_linha", 0), res_leitura.get("quantidade", 0)
+    texto_total_pecas = res_leitura.get("texto_total_pecas", "")
+    qtd_base, soma_itens, conflito_aritmetico, sem_leitura, score_ocr, lit_ok = conciliar_quantidade_deterministica(
+        itens_lidos,
+        res_leitura.get("total_pecas_linha", 0),
+        res_leitura.get("quantidade", 0),
+        texto_total_pecas=texto_total_pecas,
     )
+
+    # Micro-rechecagem focada no recorte QUANT. apenas se houver dúvida/conflito numérico
+    if mime_type != "application/pdf" and (conflito_aritmetico or not lit_ok or sem_leitura):
+        try:
+            prompt_recheck = (
+                "Releia APENAS a coluna QUANT. e a linha TOTAL DE PEÇAS desta canhota. "
+                "Informe o texto literal manuscrito (ex.: '01' = 1, traço vertical = 0, ignore SPT/Nº/Data)."
+            )
+            res_recheck = chamar_gemini_estruturado(client, prompt_recheck, [part_quant], SchemaLeituraCanhota)
+            qtd_2, soma_2, conflito_2, sem_2, score_2, lit_2 = conciliar_quantidade_deterministica(
+                res_recheck.get("itens_lidos", []) or itens_lidos,
+                res_recheck.get("total_pecas_linha", 0),
+                res_recheck.get("quantidade", 0),
+                texto_total_pecas=res_recheck.get("texto_total_pecas", ""),
+            )
+            if lit_2 and (not lit_ok or score_2 > score_ocr):
+                qtd_base, soma_itens, conflito_aritmetico, sem_leitura, score_ocr, lit_ok = (
+                    qtd_2, soma_2, conflito_2, sem_2, score_2, lit_2
+                )
+                itens_lidos = res_recheck.get("itens_lidos", []) or itens_lidos
+        except Exception:
+            pass
 
     itens_formatados = ", ".join(
         f"{int(i.get('quantidade', 0))}x {str(i.get('descricao', '')).strip()}"
@@ -323,7 +400,7 @@ def auditar_uma_canhota(idx_c, arquivo_info, lista_referencia_prompt, mapa_camin
         if isinstance(i, dict) and int(i.get("quantidade", 0)) > 0
     ) or f"{qtd_base}x Total de Peças"
 
-    score_ia = 0
+    score_grafo = 0
     status_ia = "INVALIDADO"
     detalhe_grafotecnico = "Colaborador não identificado ou sem imagem de referência na pasta /gabaritos."
     gabarito_path = None
@@ -345,12 +422,12 @@ def auditar_uma_canhota(idx_c, arquivo_info, lista_referencia_prompt, mapa_camin
             res_grafo = chamar_gemini_estruturado(
                 client, prompt_grafo, [part_roi, part_gab_1], SchemaGrafotecnico
             )
-            score_ia = max(0, min(100, int(res_grafo.get("score_confianca", 0))))
+            score_grafo = max(0, min(100, int(res_grafo.get("score_confianca", 0))))
             detalhe_grafotecnico = res_grafo.get("justificativa", "")
 
             # Cascata 1 -> 3: aciona amostras extras apenas na zona cinzenta ou com conflito aritmético
             extras_bytes = [mapa_imagens[p] for p in amostras[1:3] if p in mapa_imagens]
-            if extras_bytes and (LIMIAR_ATENCAO <= score_ia < LIMIAR_VALIDADO or conflito_aritmetico):
+            if extras_bytes and (LIMIAR_ATENCAO <= score_grafo < LIMIAR_VALIDADO or conflito_aritmetico):
                 parts_extras = [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in extras_bytes]
                 res_grafo_2 = chamar_gemini_estruturado(
                     client,
@@ -358,22 +435,26 @@ def auditar_uma_canhota(idx_c, arquivo_info, lista_referencia_prompt, mapa_camin
                     [part_full, part_gab_1] + parts_extras,
                     SchemaGrafotecnico,
                 )
-                score_2 = max(0, min(100, int(res_grafo_2.get("score_confianca", score_ia))))
-                if score_2 > score_ia:
-                    score_ia = score_2
+                score_2 = max(0, min(100, int(res_grafo_2.get("score_confianca", score_grafo))))
+                if score_2 > score_grafo:
+                    score_grafo = score_2
                     detalhe_grafotecnico = f"[Cascata 1→3] {res_grafo_2.get('justificativa', detalhe_grafotecnico)}"
 
-            status_ia = classificar_por_score(score_ia)
+    # Confiança composta: o elo mais fraco (assinatura vs. OCR numérico) governa o status
+    score_combinado = min(score_grafo, score_ocr) if colaborador_oficial else 0
+    status_ia = classificar_por_score(score_combinado)
 
-    # Gate determinístico: nunca esconde conflito de soma ou leitura vazia como VALIDADO automático
-    if conflito_aritmetico or sem_leitura:
-        status_ia = "REQUER_ATENCAO"
-        motivo = (
-            f"Conflito aritmético: soma linhas={soma_itens} vs TOTAL DE PEÇAS={res_leitura.get('total_pecas_linha', 0)}."
-            if conflito_aritmetico
-            else "Leitura numérica vazia/ambígua (requer conferência manual)."
-        )
-        detalhe_grafotecnico = f"{detalhe_grafotecnico} | {motivo}"
+    if conflito_aritmetico or sem_leitura or score_ocr < LIMIAR_VALIDADO:
+        if colaborador_oficial:
+            status_ia = "REQUER_ATENCAO"
+        motivos = []
+        if conflito_aritmetico:
+            motivos.append(f"Conflito aritmético: soma linhas={soma_itens} vs TOTAL DE PEÇAS={res_leitura.get('total_pecas_linha', 0)}.")
+        if sem_leitura:
+            motivos.append("Leitura numérica vazia/ambígua.")
+        if score_ocr < LIMIAR_VALIDADO:
+            motivos.append(f"OCR numérico em revisão (score_ocr={score_ocr}%, ass={score_grafo}%, lit='{texto_total_pecas}').")
+        detalhe_grafotecnico = f"{detalhe_grafotecnico} | {' '.join(motivos)}"
 
     return {
         "id": f"canhota_{idx_c}_{nome_arquivo}",
@@ -385,7 +466,9 @@ def auditar_uma_canhota(idx_c, arquivo_info, lista_referencia_prompt, mapa_camin
         "quantidade": qtd_base,
         "alterado_manual_qtd": False,
         "itens_resumo": itens_formatados,
-        "score_ia": score_ia,
+        "score_ia": score_combinado,
+        "score_grafotecnico": score_grafo,
+        "score_ocr": score_ocr,
         "status_ia": status_ia,
         "status_final": status_ia,
         "decisao_manual": None,
@@ -425,6 +508,8 @@ def montar_payload_exportacao(canhotas, total_fatura, valor_fatura, nome_fatura)
             "quantidade_final": qtd_final,
             "alterado_manual_qtd": bool(item.get("alterado_manual_qtd", qtd_final != qtd_ia)),
             "score_ia": int(item["score_ia"]),
+            "score_grafotecnico": int(item.get("score_grafotecnico", item["score_ia"])),
+            "score_ocr": int(item.get("score_ocr", 100)),
             "status_ia": item["status_ia"],
             "status_final": item["status_final"],
             "decisao_manual": item.get("decisao_manual"),
@@ -449,7 +534,7 @@ def montar_payload_exportacao(canhotas, total_fatura, valor_fatura, nome_fatura)
     }
 
 
-if "resultados_auditoria" not in st.session_state:
+if not isinstance(st.session_state.get("resultados_auditoria"), list):
     st.session_state["resultados_auditoria"] = []
 if "total_exigido_fatura" not in st.session_state:
     st.session_state["total_exigido_fatura"] = 0
@@ -497,7 +582,7 @@ acumular_remessa = st.checkbox("Acumular com resultados já auditados nesta sess
 if st.button("🚀 Executar Auditoria", type="primary"):
     if not canhotas_files or not fatura_file:
         st.warning("Envie as canhotas e a fatura para iniciar.")
-    elif not mapa_caminhos:
+    elif not colaboradores_ativos:
         st.error(f"Nenhuma assinatura de referência encontrada em `{PASTA_GABARITOS}/`.")
     else:
         try:
@@ -507,7 +592,7 @@ if st.button("🚀 Executar Auditoria", type="primary"):
                 if fatura_file.type == "application/pdf":
                     fatura_contents = [types.Part.from_bytes(data=fatura_bytes, mime_type="application/pdf")]
                 else:
-                    part_fat, _, _ = preparacao_imagem_condicional(fatura_bytes, fatura_file.type or "image/jpeg")
+                    part_fat, _, _, _ = preparacao_imagem_condicional(fatura_bytes, fatura_file.type or "image/jpeg")
                     fatura_contents = [part_fat]
 
                 prompt_fatura = (
@@ -629,6 +714,8 @@ if st.session_state["resultados_auditoria"]:
     for colab, group in df_canhotas.groupby("colaborador_oficial"):
         qtd_total_colab = int(group["quantidade_final"].sum())
         media_score = int(round(group["score_ia"].mean()))
+        media_grafo = int(round(group["score_grafotecnico"].mean())) if "score_grafotecnico" in group else media_score
+        media_ocr = int(round(group["score_ocr"].mean())) if "score_ocr" in group else 100
         statuses = set(group["status_final"])
         teve_ajuste_qtd = bool(group["alterado_manual_qtd"].any())
 
@@ -639,11 +726,11 @@ if st.session_state["resultados_auditoria"]:
         c_qtd.write(f"**{qtd_total_colab}** item(ns){sufixo_qtd}")
 
         if statuses == {"VALIDADO"}:
-            c_status.markdown(f"🟢 **Validações OK ({media_score}%)**")
+            c_status.markdown(f"🟢 **Validações OK ({media_score}%)** · `Ass {media_grafo}% / OCR {media_ocr}%`")
         elif statuses == {"INVALIDADO"}:
-            c_status.markdown(f"🔴 **Invalidado ({media_score}%)**")
+            c_status.markdown(f"🔴 **Invalidado ({media_score}%)** · `Ass {media_grafo}% / OCR {media_ocr}%`")
         else:
-            c_status.markdown(f"🟡 **Requer Atenção ({media_score}%)**")
+            c_status.markdown(f"🟡 **Requer Atenção ({media_score}%)** · `Ass {media_grafo}% / OCR {media_ocr}%`")
 
         with c_acao:
             with st.popover("🔍 Ver Evidências"):
@@ -684,7 +771,10 @@ if st.session_state["resultados_auditoria"]:
                     }[item_atual["status_final"]]
 
                     obs_decisao = f" *(Manual: {item_atual['decisao_manual']})*" if item_atual["decisao_manual"] else " *(Automático IA)*"
-                    st.markdown(f"**Status:** {badge}{obs_decisao}")
+                    st.markdown(
+                        f"**Status:** {badge}{obs_decisao} · "
+                        f"`Ass: {item_atual.get('score_grafotecnico', item_atual['score_ia'])}% | OCR: {item_atual.get('score_ocr', 100)}%`"
+                    )
                     st.caption(f"**Parecer:** {item_atual['detalhe_grafotecnico']}")
 
                     sub_col1, sub_col2 = st.columns(2)
